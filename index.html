@@ -441,6 +441,7 @@ function keepQueued(p,msg){
 }
 
 function submit(){
+  if(scanBusy||scanFile){state.sheet="invoice";render();return;}
   if(!ready()) return;
   var receipt = state.receipt.trim();
   if(receipt && (!/^https:\/\/[^\s]+$/i.test(receipt) || receipt.length > 2048)){
@@ -563,7 +564,7 @@ function fieldsHTML(){
     '<button class="row" data-act="picker" data-p="category"><span class="lbl">What was it?</span>'+catVal+'<span class="chev">›</span></button>'+
     '<button class="row" data-act="picker" data-p="source"><span class="lbl">'+(out?"Out of":"Into")+'</span>'+srcVal+'<span class="chev">›</span></button>'+
     '<button class="row" data-act="note"><span class="lbl">For what</span>'+noteVal+'<span class="chev">›</span></button>'+
-    '<button class="row" data-act="invoice"><span class="lbl">Invoice / receipt</span><span class="val'+(state.receipt.trim()?"":" empty")+'">'+(state.receipt.trim()?"Link added":"Add link") +'</span><span class="chev">›</span></button>'+
+    '<button class="row" data-act="invoice"><span class="lbl">Facture / reçu</span><span class="val'+(state.receipt.trim()?"":" empty")+'">'+(scanBusy?"Envoi…":scanFile?"À joindre":state.receipt.trim()?"Pièce jointe":"Scanner / joindre") +'</span><span class="chev">›</span></button>'+
     '<button class="row" data-act="date"><span class="lbl">Date</span>'+dateVal+'<span class="chev">›</span></button>';
 }
 function derivedHTML(cls){
@@ -1088,10 +1089,58 @@ function dateBoxHTML(){
     '<button class="cancelbtn" data-act="datetoday">Use today</button>'+
     '<button class="done" data-act="close">Done</button>';
 }
+var scanFile=null,scanBusy=false,scanError="",scanUrl="",scanSeq=0;
 function invoiceBoxHTML(){
-  return '<div class="notebox"><input aria-label="Invoice or receipt link" id="receipt" type="url" inputmode="url" maxlength="2048" value="'+esc(state.receipt)+'" placeholder="https://"></div>'+
-    '<div class="sub">Paste the link to the invoice or receipt. It will be saved with the journal entry.</div>'+
-    '<button class="done" data-act="close">Done</button>';
+ var attached=!!state.receipt.trim(),active=attached&&state.receipt===scanUrl;
+ var btn=function(id,label){return '<button type="button" class="done" data-act="'+id+'">'+label+'</button>';};
+ if(scanBusy)return '<div class="opt" role="status">Traitement du justificatif…</div>';
+ var choice='<label class="done" style="display:block;cursor:pointer;background:#2058C5;color:white">Scanner avec la caméra<input hidden type="file" accept="image/*" capture="environment" data-scan></label>'+
+ '<label class="opt" style="justify-content:center;border:1px solid var(--border)">Choisir une photo ou un PDF<input hidden type="file" accept="image/*,application/pdf" data-scan></label>';
+ return (scanError?'<div class="opt" style="color:#b42318" role="alert">'+esc(scanError)+'</div>':'')+
+ (scanFile?(scanFile.type==='image/jpeg'?'<img alt="Aperçu de la pièce" style="max-width:100%;max-height:29vh;object-fit:contain" src="data:image/jpeg;base64,'+scanFile.data+'">':'<div class="opt">PDF · '+esc(scanFile.name)+'</div>')+
+ '<div class="sheetnote">Vérifiez la lisibilité. L’envoi crée une copie privée dans Drive. Validez ensuite l’opération.</div>'+btn('scanSend','Joindre à la saisie')+btn('scanClear','Retirer et recommencer'):
+ (active?'<div class="opt">✓ Justificatif déposé sur Drive</div>':choice+'<div class="sheetnote">Photo compressée ou PDF de 4 Mo maximum. Connexion requise pour joindre un fichier.</div>')+
+ (!active?'<div class="notebox"><input aria-label="Lien du justificatif" id="receipt" type="url" inputmode="url" maxlength="2048" value="'+esc(state.receipt)+'" placeholder="Ou coller un lien https://"></div>':'')+
+ (attached?btn('scanDetach','Détacher le lien'):'')+btn('close','Terminé'));
+}
+async function prepareScan(file){
+ if(!file.size||file.size>25*1024*1024)throw Error('Fichier vide ou supérieur à 25 Mo.');
+ var pdf=file.type==='application/pdf'||/\.pdf$/i.test(file.name),blob=file;
+ if(!pdf){
+   var url=URL.createObjectURL(file),im=new Image();
+   try{
+    await new Promise(function(ok,no){im.onload=ok;im.onerror=function(){no(Error('Image non lisible. Essayez une photo JPEG.'));};im.src=url;});
+    var scale=Math.min(1,2200/Math.max(im.naturalWidth,im.naturalHeight)),cv=document.createElement('canvas');
+    cv.width=Math.max(1,Math.round(im.naturalWidth*scale));cv.height=Math.max(1,Math.round(im.naturalHeight*scale));
+    var ctx=cv.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,cv.width,cv.height);ctx.drawImage(im,0,0,cv.width,cv.height);
+    blob=await new Promise(function(ok){cv.toBlob(ok,'image/jpeg',.87);});
+   }finally{URL.revokeObjectURL(url);}
+ }
+ if(!blob||blob.size>4194304)throw Error('La pièce doit peser au maximum 4 Mo après compression.');
+ var bytes=await blob.arrayBuffer(),u=new Uint8Array(bytes);
+ if(pdf&&String.fromCharCode.apply(null,u.slice(0,5))!=='%PDF-')throw Error('PDF non valide.');
+ var hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),function(x){return ('0'+x.toString(16)).slice(-2);}).join('');
+ return {name:file.name,cid:'cl-'+Date.now()+'-'+hash.slice(0,12),type:pdf?'application/pdf':'image/jpeg',size:blob.size,hash:hash,data:b64(bytes)};
+}
+document.addEventListener('change',async function(e){
+ var input=e.target;if(!input.hasAttribute('data-scan')||!input.files.length||scanBusy)return;
+ var file=input.files[0],seq=++scanSeq;scanBusy=true;scanError='';render();
+ try{var item=await prepareScan(file);if(seq===scanSeq)scanFile=item;}
+ catch(err){scanError=err.message||'Impossible de lire cette pièce.';}
+ finally{scanBusy=false;render();}
+});
+async function uploadScan(){
+ if(!scanFile||scanBusy||state.locked)return;
+ if(!navigator.onLine){scanError='Reconnectez-vous pour joindre cette pièce.';render();return;}
+ var item=scanFile;scanBusy=true;scanError='';render();
+ try{
+ var signed=await signPayload({cid:item.cid,type:'RECEIPT_UPLOAD',amount:item.size,account:item.type,source:'SCAN',date:todayISO(),description:item.hash,scan:item.data});
+ var resp=await Promise.race([send(signed),new Promise(function(_,reject){setTimeout(function(){reject(Error("timeout"));},60000);})]);
+ if(!resp.ok||!/^https:\/\/drive\.google\.com\//.test(resp.url))throw Error('upload');
+ if(scanFile!==item)return;
+ scanUrl=state.receipt=resp.url;scanFile=null;state.sheet=null;if(history.state&&history.state.v==='s'){prevSheetWatch.was=false;history.back();}toast('Justificatif joint. Validez la saisie.');
+ }catch(err){scanError='Envoi impossible. La pièce reste ici. Réessayez avec une connexion stable.';}
+ finally{scanBusy=false;render();}
 }
 function noteBoxHTML(){
   return '<div class="notebox"><input id="note" value="'+esc(state.description)+'" placeholder="e.g. ENEO electricity bill for August"></div>';
@@ -1129,7 +1178,7 @@ function sheetsHTML(){
       '<button class="done" data-act="close">Done</button>';
   } else if(s==="picker"){
     inner = '<h2>'+esc(pickerTitle())+'</h2>'+pickerOptionsHTML();
-  } else if(s==="invoice"){ inner = '<h2>Invoice / receipt</h2>'+invoiceBoxHTML(); }
+  } else if(s==="invoice"){ inner = '<h2>Facture / reçu</h2>'+invoiceBoxHTML(); }
   else if(s==="note"){
     inner = '<h2>What was it for?</h2>'+noteBoxHTML()+
       '<div class="sub">Written as-is into the Google Sheet.</div>'+
@@ -1148,7 +1197,7 @@ function dialogHTML(){
   var title, inner;
   if(s==="entry"){ title = "Voucher"; inner = entrySheetInner(); }
   else if(s==="picker"){ title = pickerTitle(); inner = pickerOptionsHTML(); }
-  else if(s==="invoice"){ title = "Invoice / receipt"; inner = invoiceBoxHTML(); }
+  else if(s==="invoice"){ title = "Facture / reçu"; inner = invoiceBoxHTML(); }
   else if(s==="note"){ title = "What was it for?"; inner = noteBoxHTML()+
     '<div class="sub">Written as-is into the Google Sheet.</div><button class="done" data-act="close">Done</button>'; }
   else if(s==="date"){ title = "When was it?"; inner = dateBoxHTML(); }
@@ -1186,7 +1235,11 @@ document.addEventListener("click", function(e){
   var act = t.getAttribute("data-act"), p = t.getAttribute("data-p");
   if(act==="stop"){ return; }
   var prevSheet = state.sheet;
+  if(scanBusy && act!=="unlock")return;
   switch(act){
+    case "scanSend": uploadScan();break;
+    case "scanClear": scanFile=null;scanError="";render();break;
+    case "scanDetach": state.receipt=scanUrl=scanError="";render();break;
     case "backdrop": state.sheet=null; state.picker=null; state.focus=null; state.selected=null; render(); break;
     case "dir": setDirection(p)(); break;
     case "screen":
@@ -1220,7 +1273,7 @@ document.addEventListener("click", function(e){
       state.category = refused.category;
       state.source = sourceLabel(refused.source);
       state.description = refused.description;
-      state.receipt = refused.receipt || "";
+      scanFile=null;scanUrl=scanError="";state.receipt = refused.receipt || "";
       state.date = refused.vdate;
       state.selected = null;
       state.sheet = null;
